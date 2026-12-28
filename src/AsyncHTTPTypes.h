@@ -75,21 +75,48 @@ struct ParsedUrl {
             res.port = 80;
         }
 
-        // Выделение хоста, порта и пути: host[:port][/path]
+        // Отрезаем фрагмент (#...), который не должен отправляться на сервер (RFC 9110)
+        int hashIdx = u.indexOf('#');
+        if (hashIdx >= 0) {
+            u = u.substring(0, hashIdx);
+        }
+
+        // Выделение хоста, порта и пути: host[:port][/path][?query]
         int slashIdx = u.indexOf('/');
+        int queryIdx = u.indexOf('?');
         String hostPort;
-        if (slashIdx >= 0) {
+        if (slashIdx >= 0 && (queryIdx < 0 || slashIdx < queryIdx)) {
             hostPort = u.substring(0, slashIdx);
             res.path = u.substring(slashIdx);
+        } else if (queryIdx >= 0) {
+            hostPort = u.substring(0, queryIdx);
+            res.path = String('/') + u.substring(queryIdx);
         } else {
             hostPort = u;
             res.path = F("/");
         }
 
+        // Защита от CR/LF и пробелов в хосте и пути (инъекция заголовков)
+        for (size_t i = 0; i < hostPort.length(); i++) {
+            char c = hostPort[i];
+            if (c <= 0x20 || c == 0x7F) return res;
+        }
+        for (size_t i = 0; i < res.path.length(); i++) {
+            char c = res.path[i];
+            if (c == '\r' || c == '\n') return res;
+        }
+
         int colonIdx = hostPort.indexOf(':');
         if (colonIdx >= 0) {
             res.host = hostPort.substring(0, colonIdx);
-            res.port = (uint16_t)hostPort.substring(colonIdx + 1).toInt();
+            String portStr = hostPort.substring(colonIdx + 1);
+            if (portStr.length() == 0) return res;
+            char* endPtr = nullptr;
+            long p = strtol(portStr.c_str(), &endPtr, 10);
+            if (endPtr == portStr.c_str() || *endPtr != '\0' || p < 1 || p > 65535) {
+                return res;
+            }
+            res.port = (uint16_t)p;
         } else {
             res.host = hostPort;
         }
@@ -120,7 +147,11 @@ namespace AsyncHTTPCore {
                     case 'r': out += '\r'; break;
                     case 't': out += '\t'; break;
                     case 'u': {
-                        if (i + 4 < in.length()) {
+                        if (i + 4 < in.length() &&
+                            isxdigit((unsigned char)in[i+1]) &&
+                            isxdigit((unsigned char)in[i+2]) &&
+                            isxdigit((unsigned char)in[i+3]) &&
+                            isxdigit((unsigned char)in[i+4])) {
                             char hex[5] = { in[i+1], in[i+2], in[i+3], in[i+4], 0 };
                             uint32_t codepoint = strtoul(hex, nullptr, 16);
                             i += 4;
@@ -134,6 +165,9 @@ namespace AsyncHTTPCore {
                                 out += (char)(0x80 | ((codepoint >> 6) & 0x3F));
                                 out += (char)(0x80 | (codepoint & 0x3F));
                             }
+                        } else {
+                            out += '\\';
+                            out += 'u';
                         }
                         break;
                     }
@@ -153,9 +187,10 @@ namespace AsyncHTTPCore {
         String out = in;
         out.replace(F("&quot;"), F("\""));
         out.replace(F("&apos;"), F("'"));
-        out.replace(F("&amp;"), F("&"));
         out.replace(F("&lt;"), F("<"));
         out.replace(F("&gt;"), F(">"));
+        // &amp; заменяется последним, чтобы &amp;lt; не превращался в <
+        out.replace(F("&amp;"), F("&"));
         return out;
     }
 
@@ -167,13 +202,27 @@ namespace AsyncHTTPCore {
             String needle = F("\"");
             needle += search;
             needle += F("\"");
-            int pos = str.indexOf(needle);
-            if (pos < 0) return "";
 
-            int colon = str.indexOf(':', pos + needle.length());
-            if (colon < 0) return "";
+            int searchFrom = 0;
+            int colon = -1;
+            while (true) {
+                int pos = str.indexOf(needle, searchFrom);
+                if (pos < 0) return "";
 
-            size_t idx = colon + 1;
+                size_t afterKey = (size_t)pos + needle.length();
+                while (afterKey < str.length() &&
+                       (str[afterKey] == ' ' || str[afterKey] == '\t' ||
+                        str[afterKey] == '\r' || str[afterKey] == '\n')) {
+                    afterKey++;
+                }
+                if (afterKey < str.length() && str[afterKey] == ':') {
+                    colon = (int)afterKey;
+                    break;
+                }
+                searchFrom = pos + 1;
+            }
+
+            size_t idx = (size_t)colon + 1;
             while (idx < str.length() && (str[idx] == ' ' || str[idx] == '\t' || str[idx] == '\r' || str[idx] == '\n')) {
                 idx++;
             }
@@ -183,7 +232,16 @@ namespace AsyncHTTPCore {
                 size_t start = idx + 1;
                 size_t end = start;
                 while (end < str.length()) {
-                    if (str[end] == '"' && str[end - 1] != '\\') break;
+                    if (str[end] == '"') {
+                        // Считаем подряд идущие '\' перед кавычкой: чётное число означает неэкранированную кавычку
+                        size_t bs = 0;
+                        size_t k = end;
+                        while (k > start && str[k - 1] == '\\') {
+                            bs++;
+                            k--;
+                        }
+                        if ((bs & 1) == 0) break;
+                    }
                     end++;
                 }
                 return jsonUnescape(str.substring(start, end));
@@ -202,22 +260,31 @@ namespace AsyncHTTPCore {
             openTag += search;
             openTag += F(">");
             int pos = str.indexOf(openTag);
-            if (pos < 0) {
+            size_t start = 0;
+            bool found = false;
+
+            if (pos >= 0) {
+                start = (size_t)pos + openTag.length();
+                found = true;
+            } else {
                 String openTagAttr = F("<");
                 openTagAttr += search;
                 openTagAttr += F(" ");
                 pos = str.indexOf(openTagAttr);
                 if (pos >= 0) {
                     int closingAngle = str.indexOf('>', pos);
-                    if (closingAngle > 0) {
-                        pos = closingAngle - openTag.length() + 1;
-                    } else {
-                        pos = -1;
+                    if (closingAngle > pos) {
+                        // Самозакрывающийся тег <tag .../> не содержит тела
+                        if (str[closingAngle - 1] == '/') {
+                            return "";
+                        }
+                        start = (size_t)closingAngle + 1;
+                        found = true;
                     }
                 }
             }
-            if (pos >= 0) {
-                size_t start = pos + openTag.length();
+
+            if (found && start < str.length()) {
                 String closeTag = F("</");
                 closeTag += search;
                 closeTag += F(">");

@@ -3,6 +3,10 @@
 
 #include <Arduino.h>
 #include <queue>
+#include <utility>
+#include <limits.h>
+#include <errno.h>
+#include <ctype.h>
 #include "AsyncHTTPTypes.h"
 
 #if defined(ESP8266)
@@ -17,6 +21,7 @@
     #include <WiFiClientSecure.h>
     #include <freertos/FreeRTOS.h>
     #include <freertos/task.h>
+    #include <freertos/semphr.h>
     using SecureClient = WiFiClientSecure;
 #else
     #error "Platform not supported! Only ESP8266 and ESP32 are supported."
@@ -39,6 +44,8 @@ public:
     AsyncHTTP(bool useTask = false) : _clientHttp(), _clientHttps() {
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
         _useTask = useTask;
+        _queueMutex = xSemaphoreCreateMutex();
+        _taskDoneSem = xSemaphoreCreateBinary();
 #else
         (void)useTask;
 #endif
@@ -52,18 +59,43 @@ public:
 
     ~AsyncHTTP() {
         stop();
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+        if (!_taskAlive) {
+            if (_queueMutex) {
+                vSemaphoreDelete(_queueMutex);
+                _queueMutex = nullptr;
+            }
+            if (_taskDoneSem) {
+                vSemaphoreDelete(_taskDoneSem);
+                _taskDoneSem = nullptr;
+            }
+        }
+#endif
     }
 
     // Инициализация и запуск библиотеки (и фоновой задачи FreeRTOS на ESP32)
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
     bool begin(BaseType_t core = 1, uint32_t stackSize = 8192, UBaseType_t priority = 1) {
+        if (!_queueMutex) _queueMutex = xSemaphoreCreateMutex();
+        if (!_taskDoneSem) _taskDoneSem = xSemaphoreCreateBinary();
+
+        if (_useTask && _taskAlive) {
+            _started = true;
+            return true; // Уже запущена
+        }
+
         _started = true;
+        _stopRequested = false;
+        _closeRequested = false;
         _state = STATE_IDLE;
         _lastError = ASYNC_HTTP_OK;
 
         if (_useTask) {
-            if (_taskHandle != nullptr) return true; // Уже запущена
+            if (_taskDoneSem) {
+                xSemaphoreTake(_taskDoneSem, 0);
+            }
             _running = true;
+            _taskAlive = true;
             BaseType_t res = xTaskCreatePinnedToCore(
                 _taskWorker,
                 "AsyncHttpTask",
@@ -75,6 +107,7 @@ public:
             );
             if (res != pdPASS) {
                 _running = false;
+                _taskAlive = false;
                 _taskHandle = nullptr;
                 return false;
             }
@@ -85,6 +118,8 @@ public:
     bool begin(int core = 1, uint32_t stackSize = 8192, int priority = 1) {
         (void)core; (void)stackSize; (void)priority;
         _started = true;
+        _stopRequested = false;
+        _closeRequested = false;
         _state = STATE_IDLE;
         _lastError = ASYNC_HTTP_OK;
         return true;
@@ -94,81 +129,69 @@ public:
     // Остановка всех сетевых операций, очистка очереди и закрытие соединений
     void stop() {
         _started = false;
+        _stopRequested = true;
+        _closeRequested = true;
 
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
-        if (_taskHandle != nullptr) {
+        if (_useTask && _taskAlive) {
             _running = false;
-            if (xTaskGetCurrentTaskHandle() != _taskHandle) {
-                uint32_t waitTimeout = millis() + 1000;
-                while (_taskHandle != nullptr && millis() < waitTimeout) {
+            // Если stop() вызван из колбэка внутри самой задачи воркера — не ждём себя
+            if (xTaskGetCurrentTaskHandle() == _taskHandle) {
+                _clearQueue();
+                return;
+            }
+            // Безопасно ждём штатного завершения воркера без опасного vTaskDelete()
+            uint32_t waitMs = _defaultTimeoutMs + 2000UL;
+            if (waitMs < 3000UL) waitMs = 3000UL;
+            if (_taskDoneSem) {
+                xSemaphoreTake(_taskDoneSem, pdMS_TO_TICKS(waitMs));
+            } else {
+                uint32_t start = millis();
+                while (_taskAlive && (millis() - start) < waitMs) {
                     vTaskDelay(pdMS_TO_TICKS(10));
                 }
-                if (_taskHandle != nullptr) {
-                    vTaskDelete(_taskHandle);
-                    _taskHandle = nullptr;
-                }
             }
+            // Очищаем очередь, если что-то добавили параллельно
+            _clearQueue();
+            if (!_taskAlive) {
+                _closeAllClients();
+                _resetActiveRequestBuffers();
+                _state = STATE_IDLE;
+            }
+            return;
         }
 #endif
 
-        if (_activeClient && _activeClient->connected()) {
-            _activeClient->stop();
+        _closeAllClients();
+
+        AsyncHttpCallback activeCb = nullptr;
+        if (_state != STATE_IDLE) {
+            if (!_inCallback) {
+                activeCb = std::move(_currentReq.callback);
+            }
+            _resetActiveRequestBuffers();
+            _state = STATE_IDLE;
         }
-        _activeClient = nullptr;
-        _connectedHost = "";
-        _connectedPort = 0;
-        _state = STATE_IDLE;
+
+        if (activeCb) {
+            AsyncHttpResponse r;
+            r.code = ASYNC_HTTP_ERR_CANCELLED;
+            _lastError = ASYNC_HTTP_ERR_CANCELLED;
+            activeCb(r);
+        }
+
         _clearQueue();
     }
 
     // Неблокирующий шаг конечного автомата.
     // На ESP8266 обязательно вызывается в loop().
-    // На ESP32 при useTask=true вызывается автоматически воркером FreeRTOS.
+    // На ESP32 при useTask=true вызывается автоматически воркером FreeRTOS
+    // (вызов из loop() безопасен и игнорируется).
     void tick() {
-        if (!_started) return;
-
-        if (WiFi.status() != WL_CONNECTED) {
-            if (_state != STATE_IDLE) {
-                _setError(ASYNC_HTTP_ERR_NO_WIFI);
-                if (_activeClient && _activeClient->connected()) {
-                    _activeClient->stop();
-                }
-                _finishRequest();
-            }
-            return;
-        }
-
-        switch (_state) {
-            case STATE_IDLE:
-                _handleIdleState();
-                break;
-
-            case STATE_CONNECTING:
-                _handleConnecting();
-                break;
-
-            case STATE_SENDING:
-                _handleSending();
-                break;
-
-            case STATE_WAIT_HEADERS:
-                _handleWaitHeaders();
-                break;
-
-            case STATE_READ_HEADERS:
-                _handleReadHeaders();
-                break;
-
-            case STATE_READ_BODY:
-                if (_isChunked) {
-                    _handleReadBodyChunked();
-                } else if (_contentLength >= 0) {
-                    _handleReadBodyContentLength();
-                } else {
-                    _handleReadBodyEof();
-                }
-                break;
-        }
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+        if (_useTask && _taskAlive) return;
+#endif
+        _tickInternal();
     }
 
     // --- Методы отправки HTTP-запросов ---
@@ -188,63 +211,93 @@ public:
     }
 
     // Асинхронный POST запрос (String)
-    bool post(const String& url, const String& payload, 
-              const char* contentType = "application/x-www-form-urlencoded", 
+    bool post(const String& url, const String& payload,
+              const char* contentType = "application/x-www-form-urlencoded",
               AsyncHttpCallback cb = nullptr) {
         AsyncHttpRequest req;
         req.method = ASYNC_HTTP_POST;
         req.url = url;
         req.payload = payload;
-        req.contentType = contentType;
+        req.contentType = contentType ? String(contentType) : String();
         req.callback = cb;
         return _enqueueRequest(req);
     }
 
+    // Асинхронный POST запрос (String, contentType по умолчанию)
+    bool post(const String& url, const String& payload, AsyncHttpCallback cb) {
+        return post(url, payload, "application/x-www-form-urlencoded", cb);
+    }
+
     // Асинхронный POST запрос (const char*)
-    bool post(const char* url, const char* payload, 
-              const char* contentType = "application/x-www-form-urlencoded", 
+    bool post(const char* url, const char* payload,
+              const char* contentType = "application/x-www-form-urlencoded",
               AsyncHttpCallback cb = nullptr) {
         return post(String(url), String(payload), contentType, cb);
     }
 
+    // Асинхронный POST запрос (const char*, contentType по умолчанию)
+    bool post(const char* url, const char* payload, AsyncHttpCallback cb) {
+        return post(String(url), String(payload), "application/x-www-form-urlencoded", cb);
+    }
+
     // Асинхронный PUT запрос (String)
-    bool put(const String& url, const String& payload, 
-             const char* contentType = "application/x-www-form-urlencoded", 
+    bool put(const String& url, const String& payload,
+             const char* contentType = "application/x-www-form-urlencoded",
              AsyncHttpCallback cb = nullptr) {
         AsyncHttpRequest req;
         req.method = ASYNC_HTTP_PUT;
         req.url = url;
         req.payload = payload;
-        req.contentType = contentType;
+        req.contentType = contentType ? String(contentType) : String();
         req.callback = cb;
         return _enqueueRequest(req);
     }
 
+    // Асинхронный PUT запрос (String, contentType по умолчанию)
+    bool put(const String& url, const String& payload, AsyncHttpCallback cb) {
+        return put(url, payload, "application/x-www-form-urlencoded", cb);
+    }
+
     // Асинхронный PUT запрос (const char*)
-    bool put(const char* url, const char* payload, 
-             const char* contentType = "application/x-www-form-urlencoded", 
+    bool put(const char* url, const char* payload,
+             const char* contentType = "application/x-www-form-urlencoded",
              AsyncHttpCallback cb = nullptr) {
         return put(String(url), String(payload), contentType, cb);
     }
 
+    // Асинхронный PUT запрос (const char*, contentType по умолчанию)
+    bool put(const char* url, const char* payload, AsyncHttpCallback cb) {
+        return put(String(url), String(payload), "application/x-www-form-urlencoded", cb);
+    }
+
     // Асинхронный PATCH запрос (String)
-    bool patch(const String& url, const String& payload, 
-               const char* contentType = "application/x-www-form-urlencoded", 
+    bool patch(const String& url, const String& payload,
+               const char* contentType = "application/x-www-form-urlencoded",
                AsyncHttpCallback cb = nullptr) {
         AsyncHttpRequest req;
         req.method = ASYNC_HTTP_PATCH;
         req.url = url;
         req.payload = payload;
-        req.contentType = contentType;
+        req.contentType = contentType ? String(contentType) : String();
         req.callback = cb;
         return _enqueueRequest(req);
     }
 
+    // Асинхронный PATCH запрос (String, contentType по умолчанию)
+    bool patch(const String& url, const String& payload, AsyncHttpCallback cb) {
+        return patch(url, payload, "application/x-www-form-urlencoded", cb);
+    }
+
     // Асинхронный PATCH запрос (const char*)
-    bool patch(const char* url, const char* payload, 
-               const char* contentType = "application/x-www-form-urlencoded", 
+    bool patch(const char* url, const char* payload,
+               const char* contentType = "application/x-www-form-urlencoded",
                AsyncHttpCallback cb = nullptr) {
         return patch(String(url), String(payload), contentType, cb);
+    }
+
+    // Асинхронный PATCH запрос (const char*, contentType по умолчанию)
+    bool patch(const char* url, const char* payload, AsyncHttpCallback cb) {
+        return patch(String(url), String(payload), "application/x-www-form-urlencoded", cb);
     }
 
     // Асинхронный DELETE запрос без тела (String)
@@ -262,23 +315,33 @@ public:
     }
 
     // Асинхронный DELETE запрос с телом (String)
-    bool del(const String& url, const String& payload, 
-             const char* contentType = "application/x-www-form-urlencoded", 
+    bool del(const String& url, const String& payload,
+             const char* contentType = "application/x-www-form-urlencoded",
              AsyncHttpCallback cb = nullptr) {
         AsyncHttpRequest req;
         req.method = ASYNC_HTTP_DELETE;
         req.url = url;
         req.payload = payload;
-        req.contentType = contentType;
+        req.contentType = contentType ? String(contentType) : String();
         req.callback = cb;
         return _enqueueRequest(req);
     }
 
+    // Асинхронный DELETE запрос с телом (String, contentType по умолчанию)
+    bool del(const String& url, const String& payload, AsyncHttpCallback cb) {
+        return del(url, payload, "application/x-www-form-urlencoded", cb);
+    }
+
     // Асинхронный DELETE запрос с телом (const char*)
-    bool del(const char* url, const char* payload, 
-             const char* contentType = "application/x-www-form-urlencoded", 
+    bool del(const char* url, const char* payload,
+             const char* contentType = "application/x-www-form-urlencoded",
              AsyncHttpCallback cb = nullptr) {
         return del(String(url), String(payload), contentType, cb);
+    }
+
+    // Асинхронный DELETE запрос с телом (const char*, contentType по умолчанию)
+    bool del(const char* url, const char* payload, AsyncHttpCallback cb) {
+        return del(String(url), String(payload), "application/x-www-form-urlencoded", cb);
     }
 
     // Асинхронный HEAD запрос (String)
@@ -313,12 +376,7 @@ public:
     void setKeepAlive(uint8_t seconds = 10) {
         if (seconds == 0) {
             _keepAliveTimeoutSec = 0;
-            if (_activeClient && _activeClient->connected()) {
-                _activeClient->stop();
-                _activeClient = nullptr;
-                _connectedHost = "";
-                _connectedPort = 0;
-            }
+            closeConnection();
         } else if (seconds == 1) {
             // Поддержка вызова setKeepAlive(true) -> 10 секунд по умолчанию
             _keepAliveTimeoutSec = 10;
@@ -328,14 +386,19 @@ public:
         }
     }
 
-    // Принудительное закрытие активного соединения (освобождение TCP сокета и TLS буферов)
+    // Безопасное закрытие активного соединения (освобождение TCP сокета и TLS буферов).
+    // Если запрос в процессе выполнения или работает фоновая задача, закрытие откладывается до завершения шага FSM.
     void closeConnection() {
-        if (_activeClient && _activeClient->connected()) {
-            _activeClient->stop();
+        _closeRequested = true;
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+        if (_useTask && _taskAlive) {
+            return;
         }
-        _activeClient = nullptr;
-        _connectedHost = "";
-        _connectedPort = 0;
+#endif
+        if (_state == STATE_IDLE) {
+            _closeAllClients();
+            _closeRequested = false;
+        }
     }
 
     // Настройка автоматического перехода по перенаправлениям (301, 302, 303, 307, 308)
@@ -396,6 +459,11 @@ public:
     }
 
 private:
+    static constexpr size_t MAX_HEADER_LINE_LEN = 2048;
+    static constexpr size_t MAX_HEADER_COUNT = 64;
+    static constexpr size_t MAX_CHUNK_LINE_LEN = 256;
+    static constexpr size_t MAX_BYTES_PER_TICK = 1024;
+
     enum State {
         STATE_IDLE,
         STATE_CONNECTING,
@@ -417,39 +485,47 @@ private:
     Client* _activeClient = nullptr;
 
     std::queue<AsyncHttpRequest> _queue;
-    size_t _maxQueueSize = 16;
+    volatile size_t _maxQueueSize = 16;
     AsyncHttpRequest _currentReq;
     ParsedUrl _currentUrl;
     AsyncHttpResponse _response;
 
-    State _state = STATE_IDLE;
+    volatile State _state = STATE_IDLE;
     ChunkState _chunkState = CHUNK_STATE_SIZE;
     size_t _chunkRemaining = 0;
     String _chunkLine;
 
     String _headerLine;
     int _httpStatusCode = 0;
-    int _contentLength = -1;
+    long _contentLength = -1;
     bool _isChunked = false;
     bool _connectionClose = false;
+    bool _isHttp10 = false;
+    bool _hasExplicitKeepAlive = false;
+    bool _gotStatusLine = false;
+    bool _gotAnyHeaderByte = false;
+    bool _reusedKeepAlive = false;
+    bool _inCallback = false;
     String _location;
 
     uint32_t _stateStartTime = 0;
-    uint32_t _defaultTimeoutMs = 10000;
+    volatile uint32_t _defaultTimeoutMs = 10000;
     uint32_t _timeoutMs = 10000;
-    size_t _maxBodySize = 16384;
+    volatile size_t _maxBodySize = 16384;
 
-    uint8_t _keepAliveTimeoutSec = 10;
+    volatile uint8_t _keepAliveTimeoutSec = 10;
     uint32_t _idleStartTime = 0;
-    bool _followRedirects = true;
-    uint8_t _maxRedirects = 3;
+    volatile bool _followRedirects = true;
+    volatile uint8_t _maxRedirects = 3;
 
     String _connectedHost;
     uint16_t _connectedPort = 0;
     bool _connectedIsHttps = false;
 
-    bool _started = false;
-    AsyncHttpError _lastError = ASYNC_HTTP_OK;
+    volatile bool _started = false;
+    volatile bool _closeRequested = false;
+    volatile bool _stopRequested = false;
+    volatile AsyncHttpError _lastError = ASYNC_HTTP_OK;
 
     uint16_t _rxBufferSize = 2048;
     uint16_t _txBufferSize = 512;
@@ -457,29 +533,116 @@ private:
 #if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
     bool _useTask = false;
     volatile bool _running = false;
+    volatile bool _taskAlive = false;
     TaskHandle_t _taskHandle = nullptr;
-    mutable portMUX_TYPE _mux = portMUX_INITIALIZER_UNLOCKED;
+    mutable SemaphoreHandle_t _queueMutex = nullptr;
+    SemaphoreHandle_t _taskDoneSem = nullptr;
 
-    void _lock() const { portENTER_CRITICAL(&_mux); }
-    void _unlock() const { portEXIT_CRITICAL(&_mux); }
+    void _lock() const {
+        if (_queueMutex) {
+            xSemaphoreTake(_queueMutex, portMAX_DELAY);
+        }
+    }
+    void _unlock() const {
+        if (_queueMutex) {
+            xSemaphoreGive(_queueMutex);
+        }
+    }
 
     static void _taskWorker(void* param) {
         AsyncHTTP* self = static_cast<AsyncHTTP*>(param);
+        TickType_t activeDelay = pdMS_TO_TICKS(1);
+        if (activeDelay == 0) activeDelay = 1;
+        TickType_t idleDelay = pdMS_TO_TICKS(10);
+        if (idleDelay == 0) idleDelay = 1;
+
         while (self->_running) {
-            self->tick();
+            self->_tickInternal();
+            if (!self->_running) break;
             if (self->isIdle()) {
-                vTaskDelay(pdMS_TO_TICKS(10));
+                vTaskDelay(idleDelay);
             } else {
-                vTaskDelay(pdMS_TO_TICKS(1));
+                vTaskDelay(activeDelay);
             }
         }
+
+        // Штатное завершение: закрываем сокеты и отменяем активный запрос
+        self->_closeAllClients();
+        AsyncHttpCallback activeCb = nullptr;
+        if (self->_state != STATE_IDLE) {
+            activeCb = std::move(self->_currentReq.callback);
+            self->_resetActiveRequestBuffers();
+            self->_state = STATE_IDLE;
+        }
+        if (activeCb) {
+            AsyncHttpResponse r;
+            r.code = ASYNC_HTTP_ERR_CANCELLED;
+            self->_lastError = ASYNC_HTTP_ERR_CANCELLED;
+            activeCb(r);
+        }
+        self->_clearQueue();
+
         self->_taskHandle = nullptr;
+        self->_taskAlive = false;
+        if (self->_taskDoneSem) {
+            xSemaphoreGive(self->_taskDoneSem);
+        }
         vTaskDelete(NULL);
     }
 #else
     void _lock() const {}
     void _unlock() const {}
 #endif
+
+    void _closeActiveClient() {
+        if (_activeClient) {
+            _activeClient->stop();
+        }
+        _activeClient = nullptr;
+        _connectedHost = "";
+        _connectedPort = 0;
+        _connectedIsHttps = false;
+    }
+
+    void _closeAllClients() {
+        _clientHttp.stop();
+        _clientHttps.stop();
+        _activeClient = nullptr;
+        _connectedHost = "";
+        _connectedPort = 0;
+        _connectedIsHttps = false;
+    }
+
+    void _resetActiveRequestBuffers() {
+        _response = AsyncHttpResponse();
+        _currentReq = AsyncHttpRequest();
+        _headerLine = String();
+        _chunkLine = String();
+        _location = String();
+        _reusedKeepAlive = false;
+        _httpStatusCode = 0;
+        _contentLength = -1;
+        _isChunked = false;
+        _connectionClose = false;
+        _isHttp10 = false;
+        _hasExplicitKeepAlive = false;
+        _gotStatusLine = false;
+        _gotAnyHeaderByte = false;
+    }
+
+    void _resetHeaderParseState() {
+        _response = AsyncHttpResponse();
+        _headerLine = "";
+        _httpStatusCode = 0;
+        _contentLength = -1;
+        _isChunked = false;
+        _connectionClose = false;
+        _isHttp10 = false;
+        _hasExplicitKeepAlive = false;
+        _gotStatusLine = false;
+        _gotAnyHeaderByte = false;
+        _location = "";
+    }
 
     bool _isQueueEmpty() const {
         _lock();
@@ -489,17 +652,21 @@ private:
     }
 
     void _clearQueue() {
+        // Переносим очередь под мьютексом, а колбэки вызываем строго ВНЕ мьютекса
+        std::queue<AsyncHttpRequest> pending;
         _lock();
-        while (!_queue.empty()) {
-            AsyncHttpRequest req = _queue.front();
-            _queue.pop();
+        std::swap(pending, _queue);
+        _unlock();
+
+        while (!pending.empty()) {
+            AsyncHttpRequest req = std::move(pending.front());
+            pending.pop();
             if (req.callback) {
                 AsyncHttpResponse r;
                 r.code = ASYNC_HTTP_ERR_CANCELLED;
                 req.callback(r);
             }
         }
-        _unlock();
     }
 
     void _setError(AsyncHttpError err) {
@@ -509,7 +676,9 @@ private:
 
     bool _enqueueRequest(const AsyncHttpRequest& req) {
         if (!_started) {
-            begin();
+            if (!begin()) {
+                return false;
+            }
         }
         _lock();
         if (_queue.size() >= _maxQueueSize) {
@@ -527,34 +696,78 @@ private:
         return true;
     }
 
+    void _tickInternal() {
+        if (!_started) return;
+
+        if (WiFi.status() != WL_CONNECTED) {
+            if (_state != STATE_IDLE) {
+                _setError(ASYNC_HTTP_ERR_NO_WIFI);
+                _closeActiveClient();
+                _finishRequest();
+            } else if (_activeClient) {
+                _closeAllClients();
+            }
+            return;
+        }
+
+        switch (_state) {
+            case STATE_IDLE:
+                _handleIdleState();
+                break;
+
+            case STATE_CONNECTING:
+                _handleConnecting();
+                break;
+
+            case STATE_SENDING:
+                _handleSending();
+                break;
+
+            case STATE_WAIT_HEADERS:
+                _handleWaitHeaders();
+                break;
+
+            case STATE_READ_HEADERS:
+                _handleReadHeaders();
+                break;
+
+            case STATE_READ_BODY:
+                if (_isChunked) {
+                    _handleReadBodyChunked();
+                } else if (_contentLength >= 0) {
+                    _handleReadBodyContentLength();
+                } else {
+                    _handleReadBodyEof();
+                }
+                break;
+        }
+    }
+
     void _handleIdleState() {
-        if (_keepAliveTimeoutSec > 0 && _activeClient) {
-            if (!_activeClient->connected()) {
-                _activeClient->stop();
-                _activeClient = nullptr;
-                _connectedHost = "";
-                _connectedPort = 0;
+        if (_closeRequested) {
+            _closeAllClients();
+            _closeRequested = false;
+        } else if (_activeClient) {
+            if (_keepAliveTimeoutSec == 0 || !_activeClient->connected()) {
+                _closeActiveClient();
             } else if (millis() - _idleStartTime >= (uint32_t)_keepAliveTimeoutSec * 1000UL) {
                 LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Keep-Alive idle timeout (%u s). Closing socket.\n"),
                                (unsigned)_keepAliveTimeoutSec);
-                _activeClient->stop();
-                _activeClient = nullptr;
-                _connectedHost = "";
-                _connectedPort = 0;
+                _closeActiveClient();
             }
         }
         _processQueue();
     }
 
     void _processQueue() {
-        if (_state != STATE_IDLE) return;
+        if (_state != STATE_IDLE || !_started) return;
 
         _lock();
         if (_queue.empty()) {
             _unlock();
             return;
         }
-        _currentReq = _queue.front();
+        _currentReq = std::move(_queue.front());
         _queue.pop();
         _unlock();
 
@@ -562,6 +775,9 @@ private:
     }
 
     void _startRequest() {
+        _lastError = ASYNC_HTTP_OK;
+        _reusedKeepAlive = false;
+
         _currentUrl = ParsedUrl::parse(_currentReq.url);
         if (!_currentUrl.valid) {
             LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Invalid URL: %s\n"), _currentReq.url.c_str());
@@ -570,42 +786,74 @@ private:
             return;
         }
 
-        if (_currentUrl.isHttps) {
-            _activeClient = &_clientHttps;
-        } else {
-            _activeClient = &_clientHttp;
-        }
-
         _timeoutMs = (_currentReq.customTimeout > 0) ? _currentReq.customTimeout : _defaultTimeoutMs;
-        _activeClient->setTimeout(_timeoutMs);
 
-        // Проверяем, открыто ли уже соединение по Keep-Alive к этому же серверу
-        if (_keepAliveTimeoutSec > 0 && _activeClient && _activeClient->connected() &&
-            _connectedHost == _currentUrl.host &&
-            _connectedPort == _currentUrl.port &&
-            _connectedIsHttps == _currentUrl.isHttps) {
+        // Проверяем, можно ли переиспользовать ТЕКУЩЕЕ открытое соединение Keep-Alive
+        // (до переключения _activeClient, чтобы не потерять открытый TLS/TCP сокет при смене HTTP <-> HTTPS)
+        bool canReuse = (_keepAliveTimeoutSec > 0 &&
+                         !_closeRequested &&
+                         _activeClient != nullptr &&
+                         _activeClient->connected() &&
+                         _activeClient->available() == 0 &&
+                         _connectedHost == _currentUrl.host &&
+                         _connectedPort == _currentUrl.port &&
+                         _connectedIsHttps == _currentUrl.isHttps);
+
+        if (canReuse) {
             LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Reusing Keep-Alive connection to %s:%u\n"),
                            _currentUrl.host.c_str(), _currentUrl.port);
+            _activeClient->setTimeout(_timeoutMs);
+            _reusedKeepAlive = true;
             _state = STATE_SENDING;
             _stateStartTime = millis();
-            _handleSending();
         } else {
-            if (_activeClient && _activeClient->connected()) {
-                _activeClient->stop();
+            // Сначала закрываем старое соединение (включая возможный TLS-сокет)
+            _closeAllClients();
+            _closeRequested = false;
+
+            if (_currentUrl.isHttps) {
+                _activeClient = &_clientHttps;
+            } else {
+                _activeClient = &_clientHttp;
             }
-            _connectedHost = "";
-            _connectedPort = 0;
+            _activeClient->setTimeout(_timeoutMs);
+
             _state = STATE_CONNECTING;
             _stateStartTime = millis();
-            _handleConnecting();
         }
     }
 
     void _handleConnecting() {
+        if (!_activeClient) {
+            _setError(ASYNC_HTTP_ERR_CONNECT);
+            _finishRequest();
+            return;
+        }
+
         LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Connecting to %s:%u (%s)...\n"),
                        _currentUrl.host.c_str(), _currentUrl.port, _currentUrl.isHttps ? "HTTPS" : "HTTP");
 
-        bool ok = _activeClient->connect(_currentUrl.host.c_str(), _currentUrl.port);
+        bool ok = false;
+#if defined(ESP32) || defined(ARDUINO_ARCH_ESP32)
+        if (_currentUrl.isHttps) {
+            unsigned long hsSec = (_timeoutMs + 999UL) / 1000UL;
+            if (hsSec < 1) hsSec = 1;
+            _clientHttps.setHandshakeTimeout(hsSec);
+            ok = _clientHttps.connect(_currentUrl.host.c_str(), _currentUrl.port, (int32_t)_timeoutMs);
+        } else {
+            ok = _clientHttp.connect(_currentUrl.host.c_str(), _currentUrl.port, (int32_t)_timeoutMs);
+        }
+#else
+        _activeClient->setTimeout(_timeoutMs);
+        ok = _activeClient->connect(_currentUrl.host.c_str(), _currentUrl.port);
+#endif
+
+        // Если за время блокирующего connect() вызвали stop() — сразу прерываемся
+        if (!_started || _stopRequested) {
+            _closeAllClients();
+            return;
+        }
+
         if (!ok) {
             LOG_ASYNC_HTTP(println, F("[AsyncHTTP] Connection failed!"));
             _setError(ASYNC_HTTP_ERR_CONNECT);
@@ -620,10 +868,49 @@ private:
 
         _state = STATE_SENDING;
         _stateStartTime = millis();
-        _handleSending();
+    }
+
+    bool _hasCustomHeader(const char* name) const {
+        for (const auto& h : _currentReq.headers) {
+            if (h.name.equalsIgnoreCase(name)) return true;
+        }
+        return false;
+    }
+
+    bool _writeAll(const uint8_t* data, size_t len) {
+        size_t total = 0;
+        while (total < len) {
+            if (!_activeClient || !_activeClient->connected()) return false;
+            size_t chunk = len - total;
+            if (chunk > 512) chunk = 512;
+            size_t n = _activeClient->write(data + total, chunk);
+            if (n == 0) {
+                return false;
+            }
+            total += n;
+            yield();
+        }
+        return true;
+    }
+
+    void _retryFreshConnection() {
+        LOG_ASYNC_HTTP(println, F("[AsyncHTTP] Stale Keep-Alive socket detected, reconnecting..."));
+        _closeActiveClient();
+        _reusedKeepAlive = false;
+        _activeClient = _currentUrl.isHttps ? static_cast<Client*>(&_clientHttps)
+                                            : static_cast<Client*>(&_clientHttp);
+        _activeClient->setTimeout(_timeoutMs);
+        _state = STATE_CONNECTING;
+        _stateStartTime = millis();
     }
 
     void _handleSending() {
+        if (!_activeClient) {
+            _setError(ASYNC_HTTP_ERR_SEND);
+            _finishRequest();
+            return;
+        }
+
         const char* methodStr = "GET";
         switch (_currentReq.method) {
             case ASYNC_HTTP_GET: methodStr = "GET"; break;
@@ -634,77 +921,105 @@ private:
             case ASYNC_HTTP_PATCH: methodStr = "PATCH"; break;
         }
 
-        String req;
-        req.reserve(256 + _currentReq.payload.length());
-        req += methodStr;
-        req += ' ';
-        req += _currentUrl.path;
-        req += F(" HTTP/1.1\r\nHost: ");
-        req += _currentUrl.host;
-        if ((!_currentUrl.isHttps && _currentUrl.port != 80) || 
-            (_currentUrl.isHttps && _currentUrl.port != 443)) {
-            req += ':';
-            req += String(_currentUrl.port);
-        }
-        req += F("\r\nUser-Agent: AsyncHTTP/1.0\r\nAccept: */*\r\n");
+        // Формируем только блок заголовков (без копирования payload для экономии RAM)
+        String hdr;
+        hdr.reserve(256 + _currentReq.headers.size() * 48);
+        hdr += methodStr;
+        hdr += ' ';
+        hdr += _currentUrl.path;
+        hdr += F(" HTTP/1.1\r\n");
 
-        if (_keepAliveTimeoutSec > 0) {
-            req += F("Connection: keep-alive\r\n");
-        } else {
-            req += F("Connection: close\r\n");
-        }
-
-        if (_currentReq.payload.length() > 0 || _currentReq.method == ASYNC_HTTP_POST || 
-            _currentReq.method == ASYNC_HTTP_PUT || _currentReq.method == ASYNC_HTTP_PATCH) {
-            if (_currentReq.contentType.length() > 0) {
-                req += F("Content-Type: ");
-                req += _currentReq.contentType;
-                req += F("\r\n");
+        if (!_hasCustomHeader("Host")) {
+            hdr += F("Host: ");
+            hdr += _currentUrl.host;
+            if ((!_currentUrl.isHttps && _currentUrl.port != 80) ||
+                (_currentUrl.isHttps && _currentUrl.port != 443)) {
+                hdr += ':';
+                hdr += String(_currentUrl.port);
             }
-            req += F("Content-Length: ");
-            req += String(_currentReq.payload.length());
-            req += F("\r\n");
+            hdr += F("\r\n");
+        }
+
+        if (!_hasCustomHeader("User-Agent")) {
+            hdr += F("User-Agent: AsyncHTTP/1.0\r\n");
+        }
+        if (!_hasCustomHeader("Accept")) {
+            hdr += F("Accept: */*\r\n");
+        }
+        if (!_hasCustomHeader("Connection")) {
+            if (_keepAliveTimeoutSec > 0) {
+                hdr += F("Connection: keep-alive\r\n");
+            } else {
+                hdr += F("Connection: close\r\n");
+            }
+        }
+
+        if (_currentReq.payload.length() > 0 || _currentReq.method == ASYNC_HTTP_POST ||
+            _currentReq.method == ASYNC_HTTP_PUT || _currentReq.method == ASYNC_HTTP_PATCH) {
+            if (_currentReq.contentType.length() > 0 && !_hasCustomHeader("Content-Type")) {
+                hdr += F("Content-Type: ");
+                hdr += _currentReq.contentType;
+                hdr += F("\r\n");
+            }
+            if (!_hasCustomHeader("Content-Length")) {
+                hdr += F("Content-Length: ");
+                hdr += String(_currentReq.payload.length());
+                hdr += F("\r\n");
+            }
         }
 
         for (const auto& h : _currentReq.headers) {
-            req += h.name;
-            req += F(": ");
-            req += h.value;
-            req += F("\r\n");
+            hdr += h.name;
+            hdr += F(": ");
+            hdr += h.value;
+            hdr += F("\r\n");
         }
 
-        req += F("\r\n");
-        if (_currentReq.payload.length() > 0) {
-            req += _currentReq.payload;
-        }
+        hdr += F("\r\n");
 
         LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] -> %s %s (body %u bytes)\n"),
                        methodStr, _currentUrl.path.c_str(), (unsigned)_currentReq.payload.length());
 
-        size_t written = _activeClient->print(req);
-        _activeClient->flush();
+        bool sentOk = _writeAll((const uint8_t*)hdr.c_str(), hdr.length());
+        if (sentOk && _currentReq.payload.length() > 0) {
+            sentOk = _writeAll((const uint8_t*)_currentReq.payload.c_str(), _currentReq.payload.length());
+        }
 
-        if (written == 0) {
+        if (!sentOk) {
+            if (_reusedKeepAlive) {
+                _retryFreshConnection();
+                return;
+            }
             LOG_ASYNC_HTTP(println, F("[AsyncHTTP] Send failed!"));
             _setError(ASYNC_HTTP_ERR_SEND);
             _finishRequest();
             return;
         }
 
-        _response = AsyncHttpResponse();
-        _headerLine = "";
-        _httpStatusCode = 0;
-        _contentLength = -1;
-        _isChunked = false;
-        _connectionClose = false;
-        _location = "";
-
+        _resetHeaderParseState();
         _state = STATE_WAIT_HEADERS;
         _stateStartTime = millis();
     }
 
     void _handleWaitHeaders() {
-        if (!_activeClient->connected() && !_activeClient->available()) {
+        if (!_activeClient) {
+            _setError(ASYNC_HTTP_ERR_CONNECT);
+            _finishRequest();
+            return;
+        }
+
+        if (_activeClient->available() > 0) {
+            _state = STATE_READ_HEADERS;
+            _stateStartTime = millis();
+            return;
+        }
+
+        if (!_activeClient->connected()) {
+            // Если сервер закрыл простаивающий Keep-Alive сокет прямо в момент отправки — делаем 1 переподключение
+            if (_reusedKeepAlive) {
+                _retryFreshConnection();
+                return;
+            }
             LOG_ASYNC_HTTP(println, F("[AsyncHTTP] Connection dropped waiting for response!"));
             _setError(ASYNC_HTTP_ERR_CONNECT);
             _finishRequest();
@@ -717,18 +1032,26 @@ private:
             _finishRequest();
             return;
         }
-
-        if (_activeClient->available() > 0) {
-            _state = STATE_READ_HEADERS;
-            _stateStartTime = millis();
-            _handleReadHeaders();
-        }
     }
 
     void _handleReadHeaders() {
-        while (_activeClient->available() > 0) {
-            char c = (char)_activeClient->read();
-            _headerLine += c;
+        if (!_activeClient) {
+            _setError(ASYNC_HTTP_ERR_READ_TIMEOUT);
+            _finishRequest();
+            return;
+        }
+
+        size_t bytesThisTick = 0;
+        while (_activeClient->available() > 0 && bytesThisTick < MAX_BYTES_PER_TICK) {
+            int b = _activeClient->read();
+            if (b < 0) {
+                break;
+            }
+            bytesThisTick++;
+            _gotAnyHeaderByte = true;
+            _reusedKeepAlive = false;
+
+            char c = (char)b;
             if (c == '\n') {
                 String line = _headerLine;
                 line.trim();
@@ -740,11 +1063,21 @@ private:
                     return;
                 }
 
-                if (line.startsWith(F("HTTP/1."))) {
-                    int sp = line.indexOf(' ');
-                    if (sp > 0) {
-                        _httpStatusCode = line.substring(sp + 1, sp + 4).toInt();
-                        _response.code = _httpStatusCode;
+                if (!_gotStatusLine) {
+                    if (line.startsWith(F("HTTP/1."))) {
+                        _isHttp10 = line.startsWith(F("HTTP/1.0"));
+                        int sp = line.indexOf(' ');
+                        if (sp > 0 && sp + 4 <= (int)line.length()) {
+                            _httpStatusCode = line.substring(sp + 1, sp + 4).toInt();
+                            _response.code = _httpStatusCode;
+                            _gotStatusLine = (_httpStatusCode >= 100 && _httpStatusCode <= 599);
+                        }
+                    }
+                    if (!_gotStatusLine) {
+                        LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Invalid HTTP status line: %s\n"), line.c_str());
+                        _setError(ASYNC_HTTP_ERR_PARSE);
+                        _finishRequest();
+                        return;
                     }
                 } else {
                     int colon = line.indexOf(':');
@@ -755,15 +1088,30 @@ private:
                         val.trim();
 
                         if (name.equalsIgnoreCase(F("Content-Length"))) {
-                            _contentLength = val.toInt();
-                            _response.contentLength = _contentLength;
+                            char* endPtr = nullptr;
+                            errno = 0;
+                            long cl = strtol(val.c_str(), &endPtr, 10);
+                            if (endPtr == val.c_str() || *endPtr != '\0' || errno == ERANGE || cl < 0) {
+                                _setError(ASYNC_HTTP_ERR_PARSE);
+                                _finishRequest();
+                                return;
+                            }
+                            _contentLength = cl;
+                            _response.contentLength = (cl > INT_MAX) ? INT_MAX : (int)cl;
                         } else if (name.equalsIgnoreCase(F("Transfer-Encoding"))) {
-                            if (val.indexOf(F("chunked")) >= 0) {
+                            String lowerVal = val;
+                            lowerVal.toLowerCase();
+                            if (lowerVal.indexOf(F("chunked")) >= 0) {
                                 _isChunked = true;
                             }
                         } else if (name.equalsIgnoreCase(F("Connection"))) {
-                            if (val.equalsIgnoreCase(F("close"))) {
+                            String lowerVal = val;
+                            lowerVal.toLowerCase();
+                            if (lowerVal.indexOf(F("close")) >= 0) {
                                 _connectionClose = true;
+                            }
+                            if (lowerVal.indexOf(F("keep-alive")) >= 0) {
+                                _hasExplicitKeepAlive = true;
                             }
                         } else if (name.equalsIgnoreCase(F("Content-Type"))) {
                             _response.contentType = val;
@@ -771,10 +1119,31 @@ private:
                             _location = val;
                         }
 
-                        _response.headers.push_back({name, val});
+                        if (_response.headers.size() < MAX_HEADER_COUNT) {
+                            _response.headers.push_back({name, val});
+                        }
                     }
                 }
+            } else if (c != '\r') {
+                if (_headerLine.length() >= MAX_HEADER_LINE_LEN) {
+                    LOG_ASYNC_HTTP(println, F("[AsyncHTTP] Header line too long!"));
+                    _setError(ASYNC_HTTP_ERR_PARSE);
+                    _finishRequest();
+                    return;
+                }
+                _headerLine += c;
             }
+        }
+
+        if (!_activeClient->connected() && !_activeClient->available()) {
+            if (_reusedKeepAlive && !_gotAnyHeaderByte) {
+                _retryFreshConnection();
+                return;
+            }
+            LOG_ASYNC_HTTP(println, F("[AsyncHTTP] Connection dropped reading headers!"));
+            _setError(ASYNC_HTTP_ERR_READ_TIMEOUT);
+            _finishRequest();
+            return;
         }
 
         if (millis() - _stateStartTime > _timeoutMs) {
@@ -784,27 +1153,66 @@ private:
         }
     }
 
+    String _resolveRedirectUrl(const String& loc) const {
+        if (loc.startsWith(F("http://")) || loc.startsWith(F("https://"))) {
+            return loc;
+        }
+        String scheme = _currentUrl.isHttps ? F("https://") : F("http://");
+        if (loc.startsWith(F("//"))) {
+            return (_currentUrl.isHttps ? String(F("https:")) : String(F("http:"))) + loc;
+        }
+        String origin = scheme + _currentUrl.host;
+        if ((!_currentUrl.isHttps && _currentUrl.port != 80) ||
+            (_currentUrl.isHttps && _currentUrl.port != 443)) {
+            origin += ':';
+            origin += String(_currentUrl.port);
+        }
+        if (loc.startsWith(F("/"))) {
+            return origin + loc;
+        }
+        // Относительный путь без ведущего '/'
+        String basePath = _currentUrl.path;
+        int qIdx = basePath.indexOf('?');
+        if (qIdx >= 0) basePath = basePath.substring(0, qIdx);
+        int lastSlash = basePath.lastIndexOf('/');
+        if (lastSlash >= 0) {
+            basePath = basePath.substring(0, lastSlash + 1);
+        } else {
+            basePath = F("/");
+        }
+        return origin + basePath + loc;
+    }
+
     void _onHeadersFinished() {
-        LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] <- HTTP %d, Content-Length: %d, Chunked: %d\n"),
+        // Промежуточные ответы 1xx (например, 100 Continue): сбрасываем заголовки и ждём основной ответ
+        if (_gotStatusLine && _httpStatusCode >= 100 && _httpStatusCode < 200) {
+            LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] <- Interim HTTP %d, continuing...\n"), _httpStatusCode);
+            _resetHeaderParseState();
+            _state = STATE_WAIT_HEADERS;
+            _stateStartTime = millis();
+            return;
+        }
+
+        if (!_gotStatusLine || _httpStatusCode <= 0) {
+            _setError(ASYNC_HTTP_ERR_PARSE);
+            _finishRequest();
+            return;
+        }
+
+        // По RFC 9112 HTTP/1.0 закрывает соединение по умолчанию, если нет явного Connection: keep-alive
+        if (_isHttp10 && !_hasExplicitKeepAlive) {
+            _connectionClose = true;
+        }
+
+        LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] <- HTTP %d, Content-Length: %ld, Chunked: %d\n"),
                        _httpStatusCode, _contentLength, _isChunked ? 1 : 0);
 
         // Обработка автоматического перенаправления (301, 302, 303, 307, 308)
-        if ((_httpStatusCode == 301 || _httpStatusCode == 302 || _httpStatusCode == 303 || 
+        if ((_httpStatusCode == 301 || _httpStatusCode == 302 || _httpStatusCode == 303 ||
              _httpStatusCode == 307 || _httpStatusCode == 308) && _location.length() > 0) {
             if (_followRedirects && _currentReq.redirectCount < _maxRedirects) {
                 _currentReq.redirectCount++;
-                if (_location.startsWith(F("http://")) || _location.startsWith(F("https://"))) {
-                    _currentReq.url = _location;
-                } else if (_location.startsWith(F("/"))) {
-                    String scheme = _currentUrl.isHttps ? F("https://") : F("http://");
-                    _currentReq.url = scheme + _currentUrl.host;
-                    if ((!_currentUrl.isHttps && _currentUrl.port != 80) || 
-                        (_currentUrl.isHttps && _currentUrl.port != 443)) {
-                        _currentReq.url += ':';
-                        _currentReq.url += String(_currentUrl.port);
-                    }
-                    _currentReq.url += _location;
-                }
+                _currentReq.url = _resolveRedirectUrl(_location);
 
                 LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Following redirect (%d) to: %s\n"),
                                _httpStatusCode, _currentReq.url.c_str());
@@ -816,30 +1224,51 @@ private:
                     return;
                 }
 
-                if (newUrl.host != _currentUrl.host || newUrl.port != _currentUrl.port || 
-                    newUrl.isHttps != _currentUrl.isHttps) {
-                    if (_activeClient && _activeClient->connected()) {
-                        _activeClient->stop();
-                    }
+                // На 303 (и 301/302 для POST) переключаемся на GET без тела (RFC 9110)
+                if (_httpStatusCode == 303 ||
+                    ((_httpStatusCode == 301 || _httpStatusCode == 302) && _currentReq.method == ASYNC_HTTP_POST)) {
+                    _currentReq.method = ASYNC_HTTP_GET;
+                    _currentReq.payload = "";
+                    _currentReq.contentType = "";
                 }
 
+                // При переходе на другой origin убираем чувствительные заголовки
+                bool sameOrigin = (newUrl.host.equalsIgnoreCase(_currentUrl.host) &&
+                                   newUrl.port == _currentUrl.port &&
+                                   newUrl.isHttps == _currentUrl.isHttps);
+                if (!sameOrigin && !_currentReq.headers.empty()) {
+                    std::vector<AsyncHttpHeader> filtered;
+                    filtered.reserve(_currentReq.headers.size());
+                    for (const auto& h : _currentReq.headers) {
+                        if (!h.name.equalsIgnoreCase(F("Authorization")) &&
+                            !h.name.equalsIgnoreCase(F("Cookie"))) {
+                            filtered.push_back(h);
+                        }
+                    }
+                    _currentReq.headers = std::move(filtered);
+                }
+
+                // Всегда закрываем сокет при редиректе, чтобы не читать/не оставлять тело 301/302 в потоке
+                _closeActiveClient();
+                _reusedKeepAlive = false;
+
                 _currentUrl = newUrl;
-                if (_currentUrl.isHttps) _activeClient = &_clientHttps;
-                else _activeClient = &_clientHttp;
+                _activeClient = _currentUrl.isHttps ? static_cast<Client*>(&_clientHttps)
+                                                    : static_cast<Client*>(&_clientHttp);
+                _activeClient->setTimeout(_timeoutMs);
 
                 _state = STATE_CONNECTING;
                 _stateStartTime = millis();
-                _handleConnecting();
                 return;
-            } else if (_currentReq.redirectCount >= _maxRedirects) {
+            } else if (_followRedirects && _currentReq.redirectCount >= _maxRedirects) {
                 _setError(ASYNC_HTTP_ERR_TOO_MANY_REDIRECTS);
                 _finishRequest();
                 return;
             }
         }
 
-        // RFC 7231 / RFC 9110: Ответ на запрос HEAD никогда не содержит тело сообщения
-        if (_currentReq.method == ASYNC_HTTP_HEAD) {
+        // RFC 9110 / RFC 9112: HEAD, 204 No Content и 304 Not Modified никогда не содержат тела
+        if (_currentReq.method == ASYNC_HTTP_HEAD || _httpStatusCode == 204 || _httpStatusCode == 304) {
             _onBodyFinished();
             return;
         }
@@ -850,30 +1279,45 @@ private:
             _chunkLine = "";
             _state = STATE_READ_BODY;
             _stateStartTime = millis();
-            _handleReadBodyChunked();
         } else if (_contentLength == 0) {
             _onBodyFinished();
         } else if (_contentLength > 0) {
-            if ((size_t)_contentLength <= _maxBodySize) {
-                _response.body.reserve(_contentLength + 1);
+            if ((size_t)_contentLength > _maxBodySize) {
+                LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Content-Length (%ld) exceeds maxBodySize (%u)\n"),
+                               _contentLength, (unsigned)_maxBodySize);
+                _setError(ASYNC_HTTP_ERR_TOO_LARGE);
+                _finishRequest();
+                return;
             }
+            _response.body.reserve((size_t)_contentLength + 1);
             _state = STATE_READ_BODY;
             _stateStartTime = millis();
-            _handleReadBodyContentLength();
         } else {
             _state = STATE_READ_BODY;
             _stateStartTime = millis();
-            _handleReadBodyEof();
         }
     }
 
     void _handleReadBodyChunked() {
-        while (_activeClient->available() > 0) {
-            _stateStartTime = millis();
+        if (!_activeClient) {
+            _setError(ASYNC_HTTP_ERR_READ_TIMEOUT);
+            _finishRequest();
+            return;
+        }
 
+        size_t bytesThisTick = 0;
+        while (_activeClient->available() > 0 && bytesThisTick < MAX_BYTES_PER_TICK) {
             switch (_chunkState) {
                 case CHUNK_STATE_SIZE: {
-                    char c = (char)_activeClient->read();
+                    int b = _activeClient->read();
+                    if (b < 0) {
+                        bytesThisTick = MAX_BYTES_PER_TICK;
+                        break;
+                    }
+                    bytesThisTick++;
+                    _stateStartTime = millis();
+                    char c = (char)b;
+
                     if (c == '\n') {
                         String line = _chunkLine;
                         line.trim();
@@ -884,21 +1328,52 @@ private:
                         }
 
                         int sc = line.indexOf(';');
-                        if (sc >= 0) line = line.substring(0, sc);
+                        if (sc >= 0) {
+                            line = line.substring(0, sc);
+                            line.trim();
+                        }
 
-                        long sz = strtol(line.c_str(), nullptr, 16);
-                        if (sz == 0) {
-                            _chunkState = CHUNK_STATE_TRAILERS;
-                        } else if (sz > 0) {
-                            _chunkRemaining = (size_t)sz;
-                            _chunkState = CHUNK_STATE_DATA;
-                        } else {
+                        // Строгая проверка hex-длины чанка
+                        bool validHex = (line.length() > 0);
+                        for (size_t i = 0; i < line.length(); i++) {
+                            if (!isxdigit((unsigned char)line[i])) {
+                                validHex = false;
+                                break;
+                            }
+                        }
+
+                        if (!validHex) {
                             LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Bad chunk size hex: '%s'\n"), line.c_str());
                             _setError(ASYNC_HTTP_ERR_PARSE);
                             _finishRequest();
                             return;
                         }
+
+                        errno = 0;
+                        unsigned long sz = strtoul(line.c_str(), nullptr, 16);
+                        if (errno == ERANGE) {
+                            _setError(ASYNC_HTTP_ERR_TOO_LARGE);
+                            _finishRequest();
+                            return;
+                        }
+
+                        if (sz == 0) {
+                            _chunkState = CHUNK_STATE_TRAILERS;
+                        } else {
+                            if (sz > _maxBodySize || _response.body.length() + sz > _maxBodySize) {
+                                _setError(ASYNC_HTTP_ERR_TOO_LARGE);
+                                _finishRequest();
+                                return;
+                            }
+                            _chunkRemaining = (size_t)sz;
+                            _chunkState = CHUNK_STATE_DATA;
+                        }
                     } else if (c != '\r') {
+                        if (_chunkLine.length() >= MAX_CHUNK_LINE_LEN) {
+                            _setError(ASYNC_HTTP_ERR_PARSE);
+                            _finishRequest();
+                            return;
+                        }
                         _chunkLine += c;
                     }
                     break;
@@ -907,20 +1382,33 @@ private:
                 case CHUNK_STATE_DATA: {
                     size_t avail = _activeClient->available();
                     size_t toRead = (avail < _chunkRemaining) ? avail : _chunkRemaining;
+                    size_t budget = MAX_BYTES_PER_TICK - bytesThisTick;
+                    if (toRead > budget) toRead = budget;
                     if (toRead > 128) toRead = 128;
 
                     char buf[128];
                     int n = _activeClient->read((uint8_t*)buf, toRead);
-                    if (n > 0) {
-                        _chunkRemaining -= n;
-                        if (_response.body.length() + n <= _maxBodySize) {
-                            _response.body.concat(buf, n);
-                        } else {
+                    if (n <= 0) {
+                        bytesThisTick = MAX_BYTES_PER_TICK;
+                        break;
+                    }
+                    bytesThisTick += (size_t)n;
+                    _stateStartTime = millis();
+                    _chunkRemaining -= (size_t)n;
+
+                    if (_response.body.length() + (size_t)n <= _maxBodySize) {
+                        if (!_response.body.concat(buf, (unsigned int)n)) {
+                            // OOM при расширении строки
                             _setError(ASYNC_HTTP_ERR_TOO_LARGE);
                             _finishRequest();
                             return;
                         }
+                    } else {
+                        _setError(ASYNC_HTTP_ERR_TOO_LARGE);
+                        _finishRequest();
+                        return;
                     }
+
                     if (_chunkRemaining == 0) {
                         _chunkState = CHUNK_STATE_CRLF;
                     }
@@ -928,15 +1416,33 @@ private:
                 }
 
                 case CHUNK_STATE_CRLF: {
-                    char c = (char)_activeClient->read();
+                    int b = _activeClient->read();
+                    if (b < 0) {
+                        bytesThisTick = MAX_BYTES_PER_TICK;
+                        break;
+                    }
+                    bytesThisTick++;
+                    _stateStartTime = millis();
+                    char c = (char)b;
                     if (c == '\n') {
                         _chunkState = CHUNK_STATE_SIZE;
+                    } else if (c != '\r') {
+                        _setError(ASYNC_HTTP_ERR_PARSE);
+                        _finishRequest();
+                        return;
                     }
                     break;
                 }
 
                 case CHUNK_STATE_TRAILERS: {
-                    char c = (char)_activeClient->read();
+                    int b = _activeClient->read();
+                    if (b < 0) {
+                        bytesThisTick = MAX_BYTES_PER_TICK;
+                        break;
+                    }
+                    bytesThisTick++;
+                    _stateStartTime = millis();
+                    char c = (char)b;
                     if (c == '\n') {
                         String line = _chunkLine;
                         line.trim();
@@ -946,6 +1452,11 @@ private:
                             return;
                         }
                     } else if (c != '\r') {
+                        if (_chunkLine.length() >= MAX_HEADER_LINE_LEN) {
+                            _setError(ASYNC_HTTP_ERR_PARSE);
+                            _finishRequest();
+                            return;
+                        }
                         _chunkLine += c;
                     }
                     break;
@@ -971,27 +1482,45 @@ private:
     }
 
     void _handleReadBodyContentLength() {
-        while (_activeClient->available() > 0 && (int)_response.body.length() < _contentLength) {
-            _stateStartTime = millis();
+        if (!_activeClient) {
+            _setError(ASYNC_HTTP_ERR_READ_TIMEOUT);
+            _finishRequest();
+            return;
+        }
+
+        size_t bytesThisTick = 0;
+        while (_activeClient->available() > 0 &&
+               (long)_response.body.length() < _contentLength &&
+               bytesThisTick < MAX_BYTES_PER_TICK) {
             size_t avail = _activeClient->available();
-            size_t needed = _contentLength - _response.body.length();
+            size_t needed = (size_t)(_contentLength - (long)_response.body.length());
             size_t toRead = (avail < needed) ? avail : needed;
+            size_t budget = MAX_BYTES_PER_TICK - bytesThisTick;
+            if (toRead > budget) toRead = budget;
             if (toRead > 128) toRead = 128;
 
             char buf[128];
             int n = _activeClient->read((uint8_t*)buf, toRead);
-            if (n > 0) {
-                if (_response.body.length() + n <= _maxBodySize) {
-                    _response.body.concat(buf, n);
-                } else {
+            if (n <= 0) {
+                break;
+            }
+            bytesThisTick += (size_t)n;
+            _stateStartTime = millis();
+
+            if (_response.body.length() + (size_t)n <= _maxBodySize) {
+                if (!_response.body.concat(buf, (unsigned int)n)) {
                     _setError(ASYNC_HTTP_ERR_TOO_LARGE);
                     _finishRequest();
                     return;
                 }
+            } else {
+                _setError(ASYNC_HTTP_ERR_TOO_LARGE);
+                _finishRequest();
+                return;
             }
         }
 
-        if ((int)_response.body.length() >= _contentLength) {
+        if ((long)_response.body.length() >= _contentLength) {
             _onBodyFinished();
             return;
         }
@@ -1010,21 +1539,37 @@ private:
     }
 
     void _handleReadBodyEof() {
-        while (_activeClient->available() > 0) {
-            _stateStartTime = millis();
+        if (!_activeClient) {
+            _setError(ASYNC_HTTP_ERR_READ_TIMEOUT);
+            _finishRequest();
+            return;
+        }
+
+        size_t bytesThisTick = 0;
+        while (_activeClient->available() > 0 && bytesThisTick < MAX_BYTES_PER_TICK) {
             size_t toRead = _activeClient->available();
+            size_t budget = MAX_BYTES_PER_TICK - bytesThisTick;
+            if (toRead > budget) toRead = budget;
             if (toRead > 128) toRead = 128;
 
             char buf[128];
             int n = _activeClient->read((uint8_t*)buf, toRead);
-            if (n > 0) {
-                if (_response.body.length() + n <= _maxBodySize) {
-                    _response.body.concat(buf, n);
-                } else {
+            if (n <= 0) {
+                break;
+            }
+            bytesThisTick += (size_t)n;
+            _stateStartTime = millis();
+
+            if (_response.body.length() + (size_t)n <= _maxBodySize) {
+                if (!_response.body.concat(buf, (unsigned int)n)) {
                     _setError(ASYNC_HTTP_ERR_TOO_LARGE);
                     _finishRequest();
                     return;
                 }
+            } else {
+                _setError(ASYNC_HTTP_ERR_TOO_LARGE);
+                _finishRequest();
+                return;
             }
         }
 
@@ -1044,13 +1589,9 @@ private:
         LOG_ASYNC_HTTP(printf_P, PSTR("[AsyncHTTP] Finished: HTTP %d, body length: %u bytes\n"),
                        _response.code, (unsigned)_response.body.length());
 
-        if (_connectionClose || _keepAliveTimeoutSec == 0) {
-            if (_activeClient && _activeClient->connected()) {
-                _activeClient->stop();
-            }
-            _activeClient = nullptr;
-            _connectedHost = "";
-            _connectedPort = 0;
+        if (_connectionClose || _keepAliveTimeoutSec == 0 || _closeRequested) {
+            _closeActiveClient();
+            _closeRequested = false;
         } else {
             _idleStartTime = millis();
         }
@@ -1063,38 +1604,28 @@ private:
             _response.code = _lastError;
         }
 
-        if (_lastError != ASYNC_HTTP_OK) {
-            if (_activeClient && _activeClient->connected()) {
-                _activeClient->stop();
-            }
-            _activeClient = nullptr;
-            _connectedHost = "";
-            _connectedPort = 0;
+        if (_lastError != ASYNC_HTTP_OK || _connectionClose ||
+            _keepAliveTimeoutSec == 0 || _closeRequested || !_started) {
+            _closeActiveClient();
+            _closeRequested = false;
         }
 
-        if (_currentReq.callback) {
-            _currentReq.callback(_response);
-        }
+        // Забираем ответ и колбэк в локальные переменные и ПОЛНОСТЬЮ сбрасываем FSM ДО вызова колбэка
+        // (исключает реентерабельность и освобождает буферы класса немедленно).
+        // _lastError намеренно НЕ сбрасывается здесь, чтобы getLastError() работал после завершения запроса.
+        AsyncHttpResponse finishedResp = std::move(_response);
+        AsyncHttpCallback cb = std::move(_currentReq.callback);
 
-        // Немедленно освобождаем буферы ответа, запроса и вспомогательные строки из кучи (RAM)
-        _response = AsyncHttpResponse();
-        _currentReq = AsyncHttpRequest();
-        _headerLine = String();
-        _chunkLine = String();
-        _location = String();
-
+        _resetActiveRequestBuffers();
         _state = STATE_IDLE;
-        if (_connectionClose || _keepAliveTimeoutSec == 0) {
-            if (_activeClient && _activeClient->connected()) {
-                _activeClient->stop();
-            }
-            _activeClient = nullptr;
-            _connectedHost = "";
-            _connectedPort = 0;
-        }
-        _lastError = ASYNC_HTTP_OK;
 
-        _processQueue();
+        if (cb) {
+            _inCallback = true;
+            cb(finishedResp);
+            _inCallback = false;
+        }
+
+        // Следующий запрос из очереди подхватится на следующем вызове tick() с чистым стеком (без рекурсии).
     }
 };
 
